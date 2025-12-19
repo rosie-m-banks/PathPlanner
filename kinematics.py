@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+import torch
+from torch.func import jacrev
 import numpy as np
 
 @dataclass
@@ -35,26 +37,35 @@ class Control():
     T_zlb: float = 0.0
 
 class Quaternion():
-    def quat_mul(self, q1, q2):
-        x1, y1, z1, w1 = q1
-        x2, y2, z2, w2 = q2
-        return np.array([
+    def quat_mul(self, q, r):
+        # q, r: (..., 4)
+        x1, y1, z1, w1 = q.unbind(-1)
+        x2, y2, z2, w2 = r.unbind(-1)
+
+        return torch.stack([
             w1*x2 + x1*w2 + y1*z2 - z1*y2,
             w1*y2 - x1*z2 + y1*w2 + z1*x2,
             w1*z2 + x1*y2 - y1*x2 + z1*w2,
             w1*w2 - x1*x2 - y1*y2 - z1*z2
-        ])
+        ], dim=-1)
+
 
     def quat_normalize(self, q):
-        return q / np.linalg.norm(q)
+        return q / torch.linalg.norm(q, dim=-1, keepdim=True)
+
 
     def quat_to_rot(self, q):
-        x, y, z, w = q
-        return np.array([
-            [1-2*(y*y+z*z), 2*(x*y - z*w), 2*(x*z + y*w)],
-            [2*(x*y + z*w), 1-2*(x*x+z*z), 2*(y*z - x*w)],
-            [2*(x*z - y*w), 2*(y*z + x*w), 1-2*(x*x+y*y)]
-        ])
+        # q: (..., 4) [x,y,z,w]
+        x, y, z, w = q.unbind(-1)
+
+        R = torch.stack([
+            1 - 2*(y*y + z*z), 2*(x*y - z*w),     2*(x*z + y*w),
+            2*(x*y + z*w),     1 - 2*(x*x + z*z), 2*(y*z - x*w),
+            2*(x*z - y*w),     2*(y*z + x*w),     1 - 2*(x*x + y*y)
+        ], dim=-1)
+
+        return R.reshape(3, 3)
+
 
     def dR_dq(self, q):
         x, y, z, w = q
@@ -93,6 +104,28 @@ class RoboSub():
         self.quatHelper = Quaternion()
 
     def dynamics_model(self, x, u):
+
+        x_val = torch.tensor([
+            x.x, x.y, x.z,
+            x.q_x, x.q_y, x.q_z, x.q_w,
+            x.v_x, x.v_y, x.v_z,
+            x.omega_x, x.omega_y, x.omega_z
+        ], dtype=torch.float32)
+
+        u_val = torch.tensor([
+            u.T_rt, u.T_lt, u.T_rb, u.T_lb,
+            u.T_zrt, u.T_zlt, u.T_zrb, u.T_zlb
+        ], dtype=torch.float32)
+
+        x = x_val
+        u = u_val
+
+        ans = self.dynamics_torch(x, u)
+
+        x_pos = Position(*ans.detach().cpu().tolist())
+        print(x_pos)
+        return x_pos
+
         newX = Position()
         newX.x = x.x + x.v_x * self.dt
         newX.y = x.y + x.v_y * self.dt
@@ -231,8 +264,71 @@ class RoboSub():
         A = self.A_jacobian(x, u)
         B = self.B_jacobian(x, u)
 
-        A_t = np.eye(13) + A * self.dt
-        B_t = B * dt
+        return A, B
+    
+    def dynamics_torch(self, x, u):
 
-        return A_t, B_t
+        dt = self.dt
+
+        # --- unpack state ---
+        pos = x[0:3]
+        q   = x[3:7]
+        v   = x[7:10]
+
+        # --- unpack control ---
+        T_rt, T_lt, T_rb, T_lb, T_zrt, T_zlt, T_zrb, T_zlb = u
+
+        # --- position update ---
+        pos_new = pos + v * dt
+
+        # --- body-frame velocities ---
+        r_x = T_rt + T_lt + T_rb + T_lb
+        r_y = 0.0 * r_x  # adjust if needed
+        r_z = 0.0 * r_x
+
+        v_body = torch.stack([r_x, r_y, r_z])
+
+        # --- rotate to world frame ---
+        R = self.quatHelper.quat_to_rot(q)
+        v_world = R @ v_body
+
+        # --- angular velocities ---
+        omega = torch.stack([
+            (T_zlt + T_zlb) - (T_zrt + T_zrb),
+            (T_zrb + T_zlb) - (T_zrt + T_zlt),
+            T_rt - T_lt - T_rb + T_lb
+        ])
+
+        # --- quaternion integration ---
+        omega_quat = torch.cat([omega, torch.zeros(1, device=x.device)])
+        q_dot = 0.5 * self.quatHelper.quat_mul(q, omega_quat)
+        q_new = self.quatHelper.quat_normalize(q + q_dot * dt)
+
+        # --- assemble new state ---
+        x_new = torch.cat([
+            pos_new,
+            q_new,
+            v_world,
+            omega
+        ])
+
+        return x_new
+
+    
+    def compute_jacobians(self, x, u):
+        x = torch.tensor([
+            x.x, x.y, x.z,
+            x.q_x, x.q_y, x.q_z, x.q_w,
+            x.v_x, x.v_y, x.v_z,
+            x.omega_x, x.omega_y, x.omega_z
+        ], dtype=torch.float32)
+
+        u = torch.tensor([
+            u.T_rt, u.T_lt, u.T_rb, u.T_lb,
+            u.T_zrt, u.T_zlt, u.T_zrb, u.T_zlb
+        ], dtype=torch.float32)
+
+        A = jacrev(self.dynamics_torch, argnums=0)(x, u)
+        B = jacrev(self.dynamics_torch, argnums=1)(x, u)
+        return A, B
 
