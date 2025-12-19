@@ -6,12 +6,13 @@ class iLQR():
     def __init__(self):
         self.obstacles = []
         self.x0 = Position()
+        self.x0.z = 0
         self.goal = Position()
-        self.goal.x = self.goal.y = self.goal.z = 12
+        self.goal.x = self.goal.y = self.goal.z = 6
         self.robosub = RoboSub()
 
-        self.Q = np.diag([50, 50, 50, 1, 1, 1, 1, 10, 10, 10, 10, 10, 10])
-        self.R = 50 * np.eye(8)
+        self.Q = np.diag([25, 25, 25, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+        self.R = 1 * np.eye(8)
         # can change this later
     
     def linearize_about(self, x_ref, u_ref):
@@ -24,7 +25,7 @@ class iLQR():
         pa = self.state_to_vec(self.robosub.dynamics_model(x_ref, u_ref))
         px = A_t @ x_vec
         pu = B_t @ u_vec
-        # print(pa.shape, px.shape, pu.shape)
+
         x_next_ref = pa + px + pu
         x_next_ref = self.vec_to_state(x_next_ref)
 
@@ -75,7 +76,7 @@ class iLQR():
             J += self.cost_function(x, u, goal, self.obstacles)
         return J
 
-    def ilqr(self, X_init, U_init, max_iter=1000, tol=1e-3):
+    def ilqr(self, X_init, U_init, max_iter=100, tol=1e-3):
         X = X_init.copy()
         U = U_init.copy()
         
@@ -187,8 +188,8 @@ robosub = RoboSub()
 X_init = []  # 20-step initial guess
 
 X_init.append(ilqr_solver.x0)
-U_init = [Control() for _ in range(20)]
-for _ in range(20):
+U_init = [Control(0,3.5,0,3.5,1.25,1.25,1.25,1.25) for _ in range(40)]
+for _ in range(40):
     X_init.append(robosub.dynamics_model(X_init[-1], U_init[_]))
 
 plot_trajectory(ilqr_solver, X_init, U_init)
